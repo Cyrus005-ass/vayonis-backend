@@ -19,15 +19,22 @@ class Subscription(Base):
         ),
         Index("subscriptions_user_id_idx", "user_id"),
         Index("subscriptions_status_period_idx", "status", "current_period_end"),
+        Index("ix_subscriptions_plan_id", "plan_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
     )
     user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True),
+        ForeignKey("users.id", name="subscriptions_user_id_fkey", ondelete="CASCADE"),
+        nullable=False,
     )
-    plan_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("plans.id"), nullable=False)
+    plan_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("plans.id", name="subscriptions_plan_id_fkey"),
+        nullable=False,
+    )
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="trialing")
     current_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     current_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

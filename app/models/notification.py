@@ -23,7 +23,9 @@ class Notification(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
     )
     user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True),
+        ForeignKey("users.id", name="notifications_user_id_fkey", ondelete="CASCADE"),
+        nullable=False,
     )
     type: Mapped[str] = mapped_column("type", String(50), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)

@@ -20,10 +20,14 @@ class AiAnalysis(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
     )
     user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True),
+        ForeignKey("users.id", name="ai_analyses_user_id_fkey", ondelete="CASCADE"),
+        nullable=False,
     )
     social_account_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("social_accounts.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True),
+        ForeignKey("social_accounts.id", name="ai_analyses_social_account_id_fkey", ondelete="CASCADE"),
+        nullable=False,
     )
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="pending")
     score: Mapped[int | None] = mapped_column(Integer, nullable=True)

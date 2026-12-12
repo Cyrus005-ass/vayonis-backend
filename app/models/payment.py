@@ -20,19 +20,27 @@ class Payment(Base):
             postgresql_where=text("provider_transaction_id IS NOT NULL"),
         ),
         Index("payments_user_id_idx", "user_id"),
+        Index("ix_payments_plan_id", "plan_id"),
+        Index("ix_payments_subscription_id", "subscription_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
     )
     user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True),
+        ForeignKey("users.id", name="payments_user_id_fkey", ondelete="CASCADE"),
+        nullable=False,
     )
     subscription_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("subscriptions.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True),
+        ForeignKey("subscriptions.id", name="payments_subscription_id_fkey", ondelete="SET NULL"),
+        nullable=True,
     )
     plan_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("plans.id"), nullable=True
+        UUID(as_uuid=True),
+        ForeignKey("plans.id", name="payments_plan_id_fkey"),
+        nullable=True,
     )
     provider: Mapped[str] = mapped_column(String(30), nullable=False, server_default="kkiapay")
     provider_transaction_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
