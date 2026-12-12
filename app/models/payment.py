@@ -19,24 +19,27 @@ class Payment(Base):
             unique=True,
             postgresql_where=text("provider_transaction_id IS NOT NULL"),
         ),
+        Index("payments_user_id_idx", "user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
     subscription_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("subscriptions.id"), nullable=True
+        UUID(as_uuid=True), ForeignKey("subscriptions.id", ondelete="SET NULL"), nullable=True
     )
     plan_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("plans.id"), nullable=True
     )
-    provider: Mapped[str] = mapped_column(String(50), nullable=False)
-    provider_transaction_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    provider: Mapped[str] = mapped_column(String(30), nullable=False, server_default="kkiapay")
+    provider_transaction_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     amount_fcfa: Mapped[int] = mapped_column(Integer, nullable=False)
-    currency: Mapped[str] = mapped_column(String(10), nullable=False)
-    status: Mapped[str] = mapped_column(String(50), nullable=False)
-    payment_method: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="XOF")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="pending")
+    payment_method: Mapped[str | None] = mapped_column(String(30), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     raw_json: Mapped[dict | None] = mapped_column(

@@ -110,6 +110,7 @@ def test_check_constraints():
 
     assert any("price_fcfa >= 0" in sql for sql in checks("plans").values())
     assert any("amount_fcfa >= 0" in sql for sql in checks("payments").values())
+    assert any("score >= 0 AND score <= 100" in sql for sql in checks("ai_analyses").values())
 
 
 def test_partial_unique_indexes():
@@ -121,6 +122,9 @@ def test_partial_unique_indexes():
     sub = index("subscriptions", "subscriptions_one_live_per_user")
     assert sub.unique
     assert [c.name for c in sub.columns] == ["user_id"]
+    assert "status IN ('trialing', 'active', 'past_due')" in str(
+        sub.dialect_options["postgresql"]["where"]
+    )
 
     pay = index("payments", "payments_provider_tx_uidx")
     assert pay.unique
@@ -170,3 +174,105 @@ def test_server_defaults():
     assert "gen_random_uuid()" in str(plans.columns["id"].server_default.arg)
     assert str(plans.columns["billing_period"].server_default.arg) == "monthly"
     assert "true" in str(plans.columns["is_active"].server_default.arg)
+
+
+def _default(table, column):
+    return str(Base.metadata.tables[table].columns[column].server_default.arg)
+
+
+def test_status_and_provider_defaults():
+    assert _default("payments", "provider") == "kkiapay"
+    assert _default("payments", "currency") == "XOF"
+    assert _default("payments", "status") == "pending"
+    assert _default("payment_webhook_events", "provider") == "kkiapay"
+    assert _default("subscriptions", "status") == "trialing"
+    assert _default("ai_analyses", "status") == "pending"
+    assert "false" in _default("subscriptions", "cancel_at_period_end")
+
+
+# Longueurs vérifiées en lecture seule sur la base Supabase.
+EXPECTED_LENGTHS = {
+    ("plans", "code"): 50,
+    ("plans", "name"): 100,
+    ("plans", "billing_period"): 20,
+    ("subscriptions", "status"): 20,
+    ("payments", "status"): 20,
+    ("ai_analyses", "status"): 20,
+    ("payments", "provider"): 30,
+    ("payment_webhook_events", "provider"): 30,
+    ("payments", "currency"): 3,
+    ("notifications", "type"): 50,
+    ("notifications", "title"): 200,
+    ("notifications", "link"): 300,
+    ("payment_webhook_events", "event_id"): 150,
+    ("payment_webhook_events", "event_type"): 100,
+    ("payments", "provider_transaction_id"): 100,
+    ("payments", "payment_method"): 30,
+    ("password_reset_tokens", "token_hash"): 128,
+    ("ai_analyses", "model"): 100,
+}
+
+
+def test_column_lengths_match_supabase():
+    for (table, column), length in EXPECTED_LENGTHS.items():
+        actual = Base.metadata.tables[table].columns[column].type.length
+        assert actual == length, f"{table}.{column}: {actual} != {length}"
+
+
+def test_foreign_key_ondelete_rules():
+    cascade = [
+        ("ai_analyses", "user_id"),
+        ("ai_analyses", "social_account_id"),
+        ("notifications", "user_id"),
+        ("password_reset_tokens", "user_id"),
+        ("payments", "user_id"),
+        ("subscriptions", "user_id"),
+    ]
+    for table, column in cascade:
+        fk = next(iter(Base.metadata.tables[table].columns[column].foreign_keys))
+        assert fk.ondelete == "CASCADE", f"{table}.{column}"
+
+    fk = next(iter(Base.metadata.tables["payments"].columns["subscription_id"].foreign_keys))
+    assert fk.ondelete == "SET NULL"
+
+    for table, column in [("payments", "plan_id"), ("subscriptions", "plan_id")]:
+        fk = next(iter(Base.metadata.tables[table].columns[column].foreign_keys))
+        assert fk.ondelete is None, f"{table}.{column}"
+
+
+def _named_index(table, name):
+    found = [i for i in Base.metadata.tables[table].indexes if i.name == name]
+    assert len(found) == 1, f"{table}.{name}"
+    return found[0]
+
+
+def test_named_indexes_from_supabase():
+    from sqlalchemy.dialects import postgresql as pg_dialect_module
+    from sqlalchemy.schema import CreateIndex
+
+    pg = pg_dialect_module.dialect()
+
+    def columns(table, name):
+        return [c.name for c in _named_index(table, name).columns]
+
+    def ddl(table, name):
+        return str(CreateIndex(_named_index(table, name)).compile(dialect=pg))
+
+    assert "created_at DESC" in ddl("ai_analyses", "ai_analyses_user_created_idx")
+    assert columns("ai_analyses", "ai_analyses_user_created_idx") == ["user_id"]
+    assert "created_at DESC" in ddl("ai_analyses", "ai_analyses_account_created_idx")
+    assert columns("ai_analyses", "ai_analyses_account_created_idx") == ["social_account_id"]
+    assert "created_at DESC" in ddl("notifications", "notifications_user_created_idx")
+    assert columns("notifications", "notifications_user_created_idx") == ["user_id"]
+
+    unread = _named_index("notifications", "notifications_unread_idx")
+    assert [c.name for c in unread.columns] == ["user_id"]
+    assert "read_at IS NULL" in str(unread.dialect_options["postgresql"]["where"])
+
+    assert columns("subscriptions", "subscriptions_user_id_idx") == ["user_id"]
+    assert columns("subscriptions", "subscriptions_status_period_idx") == [
+        "status",
+        "current_period_end",
+    ]
+    assert columns("payments", "payments_user_id_idx") == ["user_id"]
+    assert columns("password_reset_tokens", "password_reset_tokens_user_id_idx") == ["user_id"]

@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSON, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -10,15 +10,22 @@ from app.core.database import Base
 
 class AiAnalysis(Base):
     __tablename__ = "ai_analyses"
+    __table_args__ = (
+        CheckConstraint("score >= 0 AND score <= 100", name="ck_ai_analyses_score_range"),
+        Index("ai_analyses_user_created_idx", "user_id", text("created_at DESC")),
+        Index("ai_analyses_account_created_idx", "social_account_id", text("created_at DESC")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
-    social_account_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("social_accounts.id"), nullable=False
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
-    status: Mapped[str] = mapped_column(String(50), nullable=False)
+    social_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("social_accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="pending")
     score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     report_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     data_used_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
