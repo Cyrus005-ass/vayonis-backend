@@ -40,14 +40,14 @@ Services disponibles :
 | `DATABASE_URL` | URL PostgreSQL (ex: `postgresql://vayonis:vayonis@localhost:5432/vayonis`) |
 | `REDIS_URL` | URL Redis (ex: `redis://localhost:6379/0`) |
 | `SECRET_KEY` | Clé secrète pour signer les JWT |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | Durée de vie des JWT (défaut : `60`) |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Durée de vie des JWT (défaut : `43200` = 30 jours) |
 | `TOKEN_ENCRYPTION_KEY` | Clé Fernet (32 bytes base64) pour chiffrer les tokens OAuth |
 
 ### OAuth
 
 | Variable | Plateforme |
 |---|---|
-| `META_APP_ID` / `META_APP_SECRET` / `META_REDIRECT_URI` | Facebook & Instagram (Meta Graph API v21.0) |
+| `META_APP_ID` / `META_APP_SECRET` / `META_REDIRECT_URI` | Facebook & Instagram (Meta Graph API v25.0) |
 | `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` / `INSTAGRAM_REDIRECT_URI` | Instagram standalone |
 | `LINKEDIN_CLIENT_ID` / `LINKEDIN_CLIENT_SECRET` / `LINKEDIN_REDIRECT_URI` | LinkedIn |
 | `TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET` / `TIKTOK_REDIRECT_URI` | TikTok (squelette) |
@@ -83,6 +83,7 @@ app/
       users.py             # Profil utilisateur
       social_accounts.py   # Connexion OAuth (Meta, Instagram, LinkedIn, TikTok, YouTube)
       posts.py             # CRUD posts, upload media, cibles, publication
+      feedback.py          # Envoi de feedback utilisateur (POST /feedback)
   core/
     config.py             # Paramètres (pydantic-settings)
     database.py           # Moteur SQLAlchemy + Session
@@ -95,11 +96,13 @@ app/
     post.py               # Post (caption, content_type, scheduled_at, status)
     post_media.py         # Association post <-> media (sort_order)
     post_target.py        # Cible de publication (platform, status, external_post_id)
+    feedback.py           # Feedback utilisateur (rating 1-5, commentaire)
   schemas/
     auth.py               # DTOs auth & onboarding
     user.py               # DTO utilisateur
     social_account.py     # DTOs comptes sociaux & OAuth
     post.py               # DTOs posts, media, cibles
+    feedback.py           # DTOs feedback (create / response)
   services/
     auth_service.py               # Logique métier auth
     google_oauth_service.py       # OAuth Google (access token -> JWT)
@@ -130,6 +133,7 @@ app/
 | `posts` | Posts (caption, content_type, scheduled_at, status) |
 | `post_media` | Lien post <-> media avec ordre de tri |
 | `post_targets` | Cibles de publication par plateforme |
+| `feedback` | Retours utilisateurs (rating 1-5, commentaire, horodatage) |
 
 Contrainte d'unicité : `(user_id, platform, external_id)` sur `social_accounts`.
 
@@ -148,6 +152,12 @@ Contrainte d'unicité : `(user_id, platform, external_id)` sur `social_accounts`
 | Méthode | URL | Description |
 |---|---|---|
 | `GET` | `/api/v1/users/me` | Profil courant (JWT requis) |
+
+### Feedback
+
+| Méthode | URL | Description |
+|---|---|---|
+| `POST` | `/api/v1/feedback` | Envoyer un feedback (JWT requis, rating 1-5) |
 
 ### Comptes sociaux
 
@@ -288,9 +298,9 @@ python scripts/test_http_smoke.py
 ## Sécurité
 
 - Mots de passe hashés avec bcrypt.
-- JWT signés avec HS256.
+- JWT signés avec HS256, durée de vie de 30 jours (`ACCESS_TOKEN_EXPIRE_MINUTES=43200`).
 - Tokens OAuth chiffrés avec Fernet avant stockage en base.
-- Les endpoints de publication et de listing nécessitent un JWT valide (`get_current_user`).
+- Les endpoints de publication, de listing et de feedback nécessitent un JWT valide (`get_current_user`).
 - Pas de token ou de secret loggé en clair.
 
 ## État actuel du projet
@@ -308,9 +318,12 @@ python scripts/test_http_smoke.py
 - Publication parallèle multi-cibles avec gestion indépendante des erreurs.
 - Rafraîchissement automatique des tokens Meta/Instagram (worker Celery Beat).
 - Tests d'intégration mockés pour Meta et LinkedIn OAuth.
+- Endpoint de feedback utilisateur (`POST /api/v1/feedback`) protégé par JWT.
+- Session persistante : JWT valide 30 jours par défaut.
 
 **Non encore implémenté / désactivé :**
 
 - TikTok et YouTube : squelettes présents (routes, OAuth, dispatch), désactivés par `ENABLE_TIKTOK=false` et `ENABLE_YOUTUBE=false` ; callbacks et publication restent à implémenter.
 - Analytics, billing, IA (flags dédiés à `false`).
 - Interface d'administration ou dashboard.
+- Endpoint de rafraîchissement explicite / décontoction côté backend (persistance assurée par la longue durée de vie du JWT).
