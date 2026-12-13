@@ -1,5 +1,3 @@
-import asyncio
-
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from datetime import datetime, UTC
 from sqlalchemy.orm import Session
@@ -22,6 +20,15 @@ from app.services import publish_dispatcher, storage_service
 from app.services.storage_service import StorageError
 
 router = APIRouter(prefix="/posts", tags=["posts"])
+
+
+def _final_status(targets: list[PostTarget]) -> str:
+    published = sum(1 for t in targets if t.status == "published")
+    if targets and published == len(targets):
+        return "published"
+    if published > 0:
+        return "partially_failed"
+    return "failed"
 
 
 @router.get("", response_model=list[PostResponse])
@@ -162,13 +169,53 @@ async def publish_post_target(
     if target.post.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
 
+    if target.status == "published":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cible déjà publiée",
+        )
+    if target.status == "processing":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Publication déjà en cours pour cette cible",
+        )
+
+    post = target.post
+    post.status = "processing"
+    target.status = "processing"
+    target.error_message = None
+    db.commit()
+    db.refresh(target)
+    db.refresh(post)
+
     try:
-        return await publish_dispatcher.publish_target(db, target)
+        result = await publish_dispatcher.publish_target(db, target)
     except Exception as exc:
+        db.rollback()
+        fresh_target = (
+            db.query(PostTarget).filter(PostTarget.id == post_target_id).first()
+        )
+        if fresh_target is not None:
+            fresh_target.status = "failed"
+            fresh_target.error_message = str(exc)
+            fresh_post = db.query(Post).filter(Post.id == fresh_target.post_id).first()
+            if fresh_post is not None:
+                all_targets = (
+                    db.query(PostTarget).filter(PostTarget.post_id == fresh_post.id).all()
+                )
+                fresh_post.status = _final_status(all_targets)
+            db.commit()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+    db.refresh(result)
+    all_targets = db.query(PostTarget).filter(PostTarget.post_id == post.id).all()
+    post.status = _final_status(all_targets)
+    db.commit()
+    db.refresh(result)
+    return result
 
 
 @router.get("/{post_id}")
@@ -246,6 +293,12 @@ async def publish_post(
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
 
+    if post.status == "processing":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Publication already in progress",
+        )
+
     targets = db.query(PostTarget).filter(PostTarget.post_id == post.id).all()
     if not targets:
         raise HTTPException(
@@ -253,14 +306,23 @@ async def publish_post(
             detail="Post has no targets to publish to",
         )
 
-    for target in targets:
+    pending_targets = [target for target in targets if target.status != "published"]
+    if not pending_targets:
+        post.status = _final_status(targets)
+        db.commit()
+        for target in targets:
+            db.refresh(target)
+        return list(targets)
+
+    for target in pending_targets:
         target.status = "processing"
         target.error_message = None
+    post.status = "processing"
     db.commit()
     for target in targets:
         db.refresh(target)
 
-    target_ids = [target.id for target in targets]
+    target_ids = [target.id for target in pending_targets]
     post_id_value = post.id
 
     async def _publish_all() -> None:
@@ -277,6 +339,8 @@ async def publish_post(
             )
 
             async def _publish_one(target: PostTarget) -> PostTarget:
+                if target.status == "published":
+                    return target
                 try:
                     return await publish_dispatcher.publish_target(task_db, target)
                 except Exception as exc:  # noqa: BLE001
@@ -287,13 +351,18 @@ async def publish_post(
                     task_db.refresh(target)
                     return target
 
-            results = await asyncio.gather(*(_publish_one(target) for target in task_targets))
+            # Traitement séquentiel : une seule session dédiée, jamais
+            # partagée entre plusieurs coroutines (les sessions SQLAlchemy
+            # ne sont pas thread-safe et les commits s'entrecroiseraient).
+            for target in task_targets:
+                await _publish_one(target)
 
             task_post = task_db.query(Post).filter(Post.id == post_id_value).first()
             if task_post is not None:
-                task_post.status = (
-                    "published" if all(t.status == "published" for t in results) else "partially_failed"
+                all_targets = (
+                    task_db.query(PostTarget).filter(PostTarget.post_id == task_post.id).all()
                 )
+                task_post.status = _final_status(all_targets)
                 task_db.commit()
         except Exception as exc:  # noqa: BLE001
             # Catch-all so a bug here never leaves targets silently stuck -
