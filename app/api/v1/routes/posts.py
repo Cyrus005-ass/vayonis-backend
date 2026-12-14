@@ -17,6 +17,7 @@ from app.schemas.post import (
     PostTargetResponse,
 )
 from app.services import publish_dispatcher, storage_service
+from app.services.error_sanitizer import sanitize_error
 from app.services.storage_service import StorageError
 
 router = APIRouter(prefix="/posts", tags=["posts"])
@@ -161,6 +162,7 @@ async def publish_post_target(
     target = (
         db.query(PostTarget)
         .filter(PostTarget.id == post_target_id)
+        .with_for_update()
         .first()
     )
     if target is None:
@@ -197,7 +199,7 @@ async def publish_post_target(
         )
         if fresh_target is not None:
             fresh_target.status = "failed"
-            fresh_target.error_message = str(exc)
+            fresh_target.error_message = sanitize_error(str(exc))
             fresh_post = db.query(Post).filter(Post.id == fresh_target.post_id).first()
             if fresh_post is not None:
                 all_targets = (
@@ -207,7 +209,7 @@ async def publish_post_target(
             db.commit()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
+            detail=sanitize_error(str(exc)),
         ) from exc
 
     db.refresh(result)
@@ -288,6 +290,7 @@ async def publish_post(
     post = (
         db.query(Post)
         .filter(Post.id == post_id, Post.user_id == current_user.id)
+        .with_for_update()
         .first()
     )
     if post is None:
@@ -346,7 +349,7 @@ async def publish_post(
                 except Exception as exc:  # noqa: BLE001
                     print(f"[publish_post background task] target {target.id} failed: {exc}")
                     target.status = "failed"
-                    target.error_message = str(exc)
+                    target.error_message = sanitize_error(str(exc))
                     task_db.commit()
                     task_db.refresh(target)
                     return target

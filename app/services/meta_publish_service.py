@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.security import decrypt_token
 from app.models.post_target import PostTarget
 from app.services import storage_service
+from app.services.error_sanitizer import sanitize_error
 
 META_GRAPH_URL = "https://graph.facebook.com/v25.0"
 
@@ -247,10 +248,10 @@ async def publish_post_target(
 
     except MetaPublishError as exc:
         post_target.status = "failed"
-        post_target.error_message = str(exc)
+        post_target.error_message = sanitize_error(str(exc))
     except httpx.HTTPError as exc:
         post_target.status = "failed"
-        post_target.error_message = f"Network error while publishing: {exc}"
+        post_target.error_message = f"Network error while publishing: {sanitize_error(str(exc))}"
     finally:
         if owns_client:
             await client.aclose()

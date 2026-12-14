@@ -17,6 +17,7 @@ from app.core.database import SessionLocal, get_db
 from app.models.post import Post
 from app.models.post_target import PostTarget
 from app.services import publish_dispatcher
+from app.services.error_sanitizer import sanitize_error
 
 router = APIRouter(prefix="/internal", tags=["internal"])
 
@@ -58,7 +59,7 @@ async def _publish_claimed(post_ids: list) -> None:
                 except Exception as exc:  # noqa: BLE001
                     db.rollback()
                     target.status = "failed"
-                    target.error_message = str(exc)
+                    target.error_message = sanitize_error(str(exc))
                     db.commit()
             post.status = _final_status(targets)
             db.commit()

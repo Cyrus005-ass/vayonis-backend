@@ -27,7 +27,9 @@ from app.models.post_target import PostTarget
 from app.models.social_account import SocialAccount
 from app.models.user import User
 from app.services import publish_dispatcher
+from app.services.error_sanitizer import sanitize_error
 from app.api.v1.routes import internal as internal_module
+from app.api.v1.routes import posts as posts_module
 
 TEST_URL = os.environ.get(
     "PHASE4_TEST_DATABASE_URL",
@@ -36,6 +38,16 @@ TEST_URL = os.environ.get(
 
 engine = create_engine(TEST_URL)
 TestingSession = sessionmaker(bind=engine, autoflush=False)
+
+if (
+    engine.url.host not in ("127.0.0.1", "localhost")
+    or not engine.url.database
+    or "test" not in engine.url.database
+):
+    pytest.skip(
+        "Base de test locale requise (127.0.0.1/localhost, nom contenant 'test')",
+        allow_module_level=True,
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -289,3 +301,78 @@ def test_publish_target_checks_ownership_before_action(db, user, client, fake_di
     resp = client.post(f"/api/v1/posts/post-targets/{target.id}/publish")
     assert resp.status_code == 403
     assert fake_dispatcher == []
+
+
+def test_sanitize_error_masks_secrets_and_url_queries():
+    raw = (
+        "Échec https://graph.facebook.com/v21.0/me/feed?access_token=SECRET1&x=1 "
+        "Bearer SECRET2 token=SECRET3 secret: SECRET4 access_token=SECRET5"
+    )
+    out = sanitize_error(raw)
+    for secret in ("SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5"):
+        assert secret not in out
+    assert "https://graph.facebook.com/v21.0/me/feed" in out
+    assert "?" not in out.split("feed")[1]
+    assert sanitize_error("") == ""
+    assert sanitize_error("erreur simple") == "erreur simple"
+
+
+def test_publish_target_error_is_sanitized_in_db_and_response(db, user, client, monkeypatch):
+    async def failing_publish(db_session, target):
+        raise Exception(
+            "Échec https://graph.facebook.com/v21.0/me/feed?access_token=SECRETTOKEN "
+            "Bearer SECRETTOKEN token=SECRETTOKEN"
+        )
+
+    monkeypatch.setattr(publish_dispatcher, "publish_target", failing_publish)
+    account = make_account(db, user)
+    post = make_post(db, user, status="draft")
+    target = make_target(db, post, account)
+
+    resp = client.post(f"/api/v1/posts/post-targets/{target.id}/publish")
+    assert resp.status_code == 400
+    assert "SECRETTOKEN" not in resp.text
+
+    db.refresh(target)
+    assert target.status == "failed"
+    assert target.error_message
+    assert "SECRETTOKEN" not in target.error_message
+
+
+def _run_concurrent_publish(url, n_threads=2):
+    barrier = threading.Barrier(n_threads)
+    statuses = []
+
+    def run():
+        c = TestClient(app)
+        barrier.wait(timeout=10)
+        statuses.append(c.post(url).status_code)
+
+    threads = [threading.Thread(target=run) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    return statuses
+
+
+def test_concurrent_publish_post_exactly_one_wins(db, user, client, fake_dispatcher, monkeypatch):
+    monkeypatch.setattr(posts_module, "SessionLocal", TestingSession)
+    account = make_account(db, user)
+    post = make_post(db, user, status="draft")
+    t1 = make_target(db, post, account)
+    t2 = make_target(db, post, account)
+
+    statuses = _run_concurrent_publish(f"/api/v1/posts/{post.id}/publish")
+    assert sorted(statuses) == [200, 409]
+    assert sorted(str(tid) for tid in fake_dispatcher) == sorted([str(t1.id), str(t2.id)])
+
+
+def test_concurrent_publish_target_exactly_one_wins(db, user, client, fake_dispatcher):
+    account = make_account(db, user)
+    post = make_post(db, user, status="draft")
+    target = make_target(db, post, account)
+
+    statuses = _run_concurrent_publish(f"/api/v1/posts/post-targets/{target.id}/publish")
+    assert sorted(statuses) == [200, 409]
+    assert [str(tid) for tid in fake_dispatcher] == [str(target.id)]

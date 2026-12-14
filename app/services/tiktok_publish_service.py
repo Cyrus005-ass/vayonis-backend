@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.config import settings
 from app.models.post_target import PostTarget
 from app.services import storage_service, tiktok_oauth_service
+from app.services.error_sanitizer import sanitize_error
 
 TIKTOK_API_URL = "https://open.tiktokapis.com/v2"
 
@@ -190,10 +191,10 @@ async def publish_post_target(
 
     except (TikTokPublishError, tiktok_oauth_service.TikTokOAuthError) as exc:
         post_target.status = "failed"
-        post_target.error_message = str(exc)
+        post_target.error_message = sanitize_error(str(exc))
     except httpx.HTTPError as exc:
         post_target.status = "failed"
-        post_target.error_message = f"Erreur réseau pendant la publication : {exc}"
+        post_target.error_message = f"Erreur réseau pendant la publication : {sanitize_error(str(exc))}"
     finally:
         if owns_client:
             await client.aclose()
