@@ -10,6 +10,14 @@ class PostCreate(BaseModel):
     scheduled_at: datetime | None = None
 
 
+class PostSchedule(BaseModel):
+    scheduled_at: datetime
+
+
+class PostUnschedule(BaseModel):
+    pass
+
+
 class PostResponse(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID

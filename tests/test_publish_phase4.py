@@ -10,6 +10,7 @@ import os
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
@@ -117,10 +118,10 @@ def make_account(db, user, platform="instagram"):
     return account
 
 
-def make_post(db, user, status="draft", scheduled_at=None):
+def make_post(db, user, status="draft", scheduled_at=None, caption="Publication de test"):
     post = Post(
         user_id=user.id,
-        caption="Publication de test",
+        caption=caption,
         content_type="post_classique",
         scheduled_at=scheduled_at,
         status=status,
@@ -376,3 +377,125 @@ def test_concurrent_publish_target_exactly_one_wins(db, user, client, fake_dispa
     statuses = _run_concurrent_publish(f"/api/v1/posts/post-targets/{target.id}/publish")
     assert sorted(statuses) == [200, 409]
     assert [str(tid) for tid in fake_dispatcher] == [str(target.id)]
+
+
+def test_create_post_always_draft_even_with_scheduled_at(db, user, client):
+    """POST /posts creates a draft even when scheduled_at is provided."""
+    future = datetime.now(UTC) + timedelta(days=1)
+    resp = client.post(
+        "/api/v1/posts",
+        json={"caption": "Test", "scheduled_at": future.isoformat()},
+    )
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["status"] == "draft"
+    assert data["scheduled_at"] is not None
+
+
+def test_schedule_post_refused_without_target_or_caption_or_media(db, user, client):
+    """Scheduling requires at least one target AND (caption OR media)."""
+    post = make_post(db, user, status="draft")
+    future = datetime.now(UTC) + timedelta(days=1)
+
+    # No target, no caption, no media
+    resp = client.post(f"/api/v1/posts/{post.id}/schedule", json={"scheduled_at": future.isoformat()})
+    assert resp.status_code == 422
+    assert "cible" in resp.json()["detail"].lower()
+
+    # Add caption but still no target
+    post.caption = "Hello"
+    db.commit()
+    resp = client.post(f"/api/v1/posts/{post.id}/schedule", json={"scheduled_at": future.isoformat()})
+    assert resp.status_code == 422
+    assert "cible" in resp.json()["detail"].lower()
+
+
+def test_schedule_post_refused_with_past_date(db, user, client):
+    """Scheduling refuses past dates (with 2min margin)."""
+    account = make_account(db, user)
+    post = make_post(db, user, status="draft", caption="Test")
+    make_target(db, post, account)
+
+    past = datetime.now(UTC) - timedelta(minutes=5)
+    resp = client.post(f"/api/v1/posts/{post.id}/schedule", json={"scheduled_at": past.isoformat()})
+    assert resp.status_code == 422
+    assert "futur" in resp.json()["detail"].lower()
+
+    # Also test date without timezone
+    naive = datetime.now() + timedelta(days=1)
+    resp = client.post(f"/api/v1/posts/{post.id}/schedule", json={"scheduled_at": naive.isoformat()})
+    assert resp.status_code == 422
+    assert "fuseau" in resp.json()["detail"].lower()
+
+
+def test_double_schedule_returns_409(db, user, client):
+    """Double schedule call returns 409."""
+    account = make_account(db, user)
+    post = make_post(db, user, status="draft", caption="Test")
+    make_target(db, post, account)
+    future = datetime.now(UTC) + timedelta(days=1)
+
+    resp1 = client.post(f"/api/v1/posts/{post.id}/schedule", json={"scheduled_at": future.isoformat()})
+    assert resp1.status_code == 200
+
+    resp2 = client.post(f"/api/v1/posts/{post.id}/schedule", json={"scheduled_at": future.isoformat()})
+    assert resp2.status_code == 409
+    assert "brouillon" in resp2.json()["detail"].lower()
+
+
+def test_unschedule_returns_to_draft(db, user, client):
+    """Unschedule returns a scheduled post to draft."""
+    account = make_account(db, user)
+    post = make_post(db, user, status="draft", caption="Test")
+    make_target(db, post, account)
+    future = datetime.now(UTC) + timedelta(days=1)
+
+    resp = client.post(f"/api/v1/posts/{post.id}/schedule", json={"scheduled_at": future.isoformat()})
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "scheduled"
+
+    resp = client.post(f"/api/v1/posts/{post.id}/unschedule")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "draft"
+    assert resp.json()["scheduled_at"] is None
+
+
+def test_upload_media_refused_if_post_not_draft_or_scheduled(db, user, client):
+    """Upload media refused if post is published/processing/failed."""
+    from io import BytesIO
+
+    for status in ("published", "processing", "failed"):
+        post = make_post(db, user, status=status)
+        file = BytesIO(b"fake image data")
+        resp = client.post(
+            f"/api/v1/posts/{post.id}/media",
+            files={"file": ("test.jpg", file, "image/jpeg")},
+        )
+        assert resp.status_code == 409
+        assert "modifiable" in resp.json()["detail"].lower()
+
+
+def test_upload_media_rejects_invalid_type(db, user, client):
+    """Upload rejects non-whitelisted content types."""
+    post = make_post(db, user, status="draft")
+    file = BytesIO(b"fake pdf data")
+    resp = client.post(
+        f"/api/v1/posts/{post.id}/media",
+        files={"file": ("test.pdf", file, "application/pdf")},
+    )
+    assert resp.status_code == 415
+    assert "non pris en charge" in resp.json()["detail"].lower()
+
+
+def test_upload_media_rejects_oversized_file(db, user, client, monkeypatch):
+    """Upload rejects files exceeding size limits."""
+    post = make_post(db, user, status="draft")
+    # Create a fake large file (over 10MB for image)
+    large_content = b"x" * (11 * 1024 * 1024)
+    file = BytesIO(large_content)
+    resp = client.post(
+        f"/api/v1/posts/{post.id}/media",
+        files={"file": ("large.jpg", file, "image/jpeg")},
+    )
+    assert resp.status_code == 413
+    assert "trop volumineux" in resp.json()["detail"].lower()

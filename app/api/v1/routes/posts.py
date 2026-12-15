@@ -1,5 +1,5 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
-from datetime import datetime, UTC
+from datetime import datetime, UTC, timedelta
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal, get_db
@@ -15,6 +15,8 @@ from app.schemas.post import (
     PostResponse,
     PostTargetCreate,
     PostTargetResponse,
+    PostSchedule,
+    PostUnschedule,
 )
 from app.services import publish_dispatcher, storage_service
 from app.services.error_sanitizer import sanitize_error
@@ -50,12 +52,20 @@ def create_post(
         caption=payload.caption,
         content_type=payload.content_type,
         scheduled_at=payload.scheduled_at,
-        status="scheduled" if payload.scheduled_at else "draft",
+        status="draft",
     )
     db.add(post)
     db.commit()
     db.refresh(post)
     return post
+
+
+# Media upload configuration
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+ALLOWED_VIDEO_TYPES = {"video/mp4", "video/quicktime"}
+ALLOWED_TYPES = ALLOWED_IMAGE_TYPES | ALLOWED_VIDEO_TYPES
+MAX_IMAGE_SIZE = 10 * 1024 * 1024  # 10 MB
+MAX_VIDEO_SIZE = 300 * 1024 * 1024  # 300 MB
 
 
 @router.post(
@@ -77,13 +87,39 @@ def upload_media_to_post(
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
 
+    if post.status not in ("draft", "scheduled"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Impossible d'ajouter un média : le post n'est plus modifiable.",
+        )
+
     content_type = file.content_type or "application/octet-stream"
+    if content_type not in ALLOWED_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Format de fichier non pris en charge. Types acceptés : JPEG, PNG, WebP, MP4, MOV.",
+        )
+
     file.file.seek(0, 2)
     size_bytes = file.file.tell()
     file.file.seek(0)
 
+    max_size = MAX_VIDEO_SIZE if content_type in ALLOWED_VIDEO_TYPES else MAX_IMAGE_SIZE
+    if size_bytes > max_size:
+        max_mb = max_size // (1024 * 1024)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Fichier trop volumineux. Taille maximale : {max_mb} Mo.",
+        )
+
     storage_key = storage_service.build_storage_key(current_user.id, file.filename or "upload")
-    storage_service.upload_file(file.file, storage_key, content_type)
+    try:
+        storage_service.upload_file(file.file, storage_key, content_type)
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Le stockage est momentanément indisponible",
+        ) from exc
 
     asset = MediaAsset(
         user_id=current_user.id,
@@ -148,6 +184,104 @@ def add_post_target(
     db.commit()
     db.refresh(target)
     return target
+
+
+def _validate_post_ready_for_schedule(db: Session, post: Post) -> str | None:
+    """Validate that a post can be scheduled.
+    Returns error message if not ready, None if ready."""
+    if not post.caption or not post.caption.strip():
+        if not db.query(PostMedia).filter(PostMedia.post_id == post.id).first():
+            return "Le post doit avoir une légende ou au moins un média pour être programmé."
+    targets = db.query(PostTarget).filter(PostTarget.post_id == post.id).all()
+    if not targets:
+        return "Le post doit avoir au moins une cible de publication."
+    return None
+
+
+@router.post(
+    "/{post_id}/schedule",
+    response_model=PostResponse,
+)
+def schedule_post(
+    post_id: str,
+    payload: PostSchedule,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Post:
+    """Schedule a draft post for future publication."""
+    post = (
+        db.query(Post)
+        .filter(Post.id == post_id, Post.user_id == current_user.id)
+        .with_for_update()
+        .first()
+    )
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+    if post.status != "draft":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Seul un brouillon peut être programmé.",
+        )
+
+    scheduled_at = payload.scheduled_at
+    if scheduled_at.tzinfo is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="La date de programmation doit inclure un fuseau horaire.",
+        )
+
+    now = datetime.now(UTC)
+    if scheduled_at <= now + timedelta(minutes=2):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="La date de programmation doit être dans le futur (marge de 2 minutes).",
+        )
+
+    error = _validate_post_ready_for_schedule(db, post)
+    if error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=error,
+        )
+
+    post.scheduled_at = scheduled_at
+    post.status = "scheduled"
+    db.commit()
+    db.refresh(post)
+    return post
+
+
+@router.post(
+    "/{post_id}/unschedule",
+    response_model=PostResponse,
+)
+def unschedule_post(
+    post_id: str,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Post:
+    """Unschedule a post, returning it to draft status."""
+    post = (
+        db.query(Post)
+        .filter(Post.id == post_id, Post.user_id == current_user.id)
+        .with_for_update()
+        .first()
+    )
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+    if post.status != "scheduled":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Seul un post programmé peut être désactivé.",
+        )
+
+    post.scheduled_at = None
+    post.status = "draft"
+    db.commit()
+    db.refresh(post)
+    return post
 
 
 @router.post(
